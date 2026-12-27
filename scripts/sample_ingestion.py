@@ -10,7 +10,7 @@ directly or orchestrated by the Airflow DAG at
 `airflow/dags/legacy_to_modern_pipeline.py`.
 
 Design goals:
-    * Idempotent, incremental loads driven by a watermark column
+    * Append-only incremental loads driven by a watermark column
     * Schema-on-read with explicit data contracts (see docs/data_contracts.md)
     * Emits structured metadata for downstream observability
     * Fails loudly and early; integrates with data_quality/validation_rules.yml
@@ -23,11 +23,12 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any
 
 import pandas as pd
 import sqlalchemy as sa
@@ -64,7 +65,7 @@ class TargetConfig:
     connection_uri: str
     schema: str = "raw"
     table_prefix: str = "legacy_"
-    write_mode: str = "append"  # append | overwrite | merge
+    write_mode: str = "append"  # append-only landing zone
 
 
 @dataclass
@@ -74,16 +75,16 @@ class IngestionResult:
     rows_extracted: int = 0
     rows_loaded: int = 0
     rows_rejected: int = 0
-    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    finished_at: Optional[str] = None
-    new_watermark: Optional[str] = None
+    started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    finished_at: str | None = None
+    new_watermark: str | None = None
     status: str = "running"
-    error: Optional[str] = None
+    error: str | None = None
 
-    def finalize(self, status: str, error: Optional[str] = None) -> "IngestionResult":
+    def finalize(self, status: str, error: str | None = None) -> IngestionResult:
         self.status = status
         self.error = error
-        self.finished_at = datetime.now(timezone.utc).isoformat()
+        self.finished_at = datetime.now(UTC).isoformat()
         return self
 
 
@@ -112,7 +113,7 @@ CREATE TABLE IF NOT EXISTS meta.ingestion_watermarks (
 """
 
 
-def get_last_watermark(target_engine: Engine, source_name: str) -> Optional[str]:
+def get_last_watermark(target_engine: Engine, source_name: str) -> str | None:
     with target_engine.begin() as conn:
         conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS meta;")
         conn.exec_driver_sql(WATERMARK_TABLE_DDL)
@@ -152,11 +153,11 @@ def set_last_watermark(
 def extract_incremental(
     source_engine: Engine,
     source: SourceConfig,
-    last_watermark: Optional[str],
+    last_watermark: str | None,
 ) -> Iterable[pd.DataFrame]:
     """Yield batches of rows newer than `last_watermark`."""
     where_clause = ""
-    params: Dict[str, Any] = {}
+    params: dict[str, Any] = {}
     if last_watermark is not None:
         where_clause = f"WHERE {source.watermark_column} > :wm"
         params["wm"] = last_watermark
@@ -168,14 +169,13 @@ def extract_incremental(
 
     log.info("Extracting from %s (watermark=%s)", source.table, last_watermark)
     with source_engine.connect().execution_options(stream_results=True) as conn:
-        for chunk in pd.read_sql(query, conn, params=params, chunksize=source.batch_size):
-            yield chunk
+        yield from pd.read_sql(query, conn, params=params, chunksize=source.batch_size)
 
 
 # ---------------------------------------------------------------------------
 # Lightweight in-flight validation
 # ---------------------------------------------------------------------------
-def load_validation_rules(path: Path) -> Dict[str, Any]:
+def load_validation_rules(path: Path) -> dict[str, Any]:
     if not path.exists():
         log.warning("No validation rules file found at %s", path)
         return {}
@@ -183,16 +183,17 @@ def load_validation_rules(path: Path) -> Dict[str, Any]:
         return yaml.safe_load(f) or {}
 
 
-def apply_validations(df: pd.DataFrame, rules: Dict[str, Any]) -> (pd.DataFrame, int):
-    """Drop rows failing not-null/unique-ish checks; return (clean_df, rejected)."""
+def apply_validations(df: pd.DataFrame, rules: dict[str, Any]) -> (pd.DataFrame, int):
+    """Reject null values and stop on missing required columns."""
     if df.empty or not rules:
         return df, 0
 
     initial = len(df)
     not_null_cols = rules.get("not_null", [])
     for col in not_null_cols:
-        if col in df.columns:
-            df = df[df[col].notna()]
+        if col not in df.columns:
+            raise ValueError(f"Missing required column: {col}")
+        df = df[df[col].notna()]
 
     rejected = initial - len(df)
     if rejected:
@@ -210,15 +211,16 @@ def load_batch(
     target_table: str,
     write_mode: str,
 ) -> int:
+    if write_mode != "append":
+        raise ValueError("Only append is supported for the incremental landing zone")
     if df.empty:
         return 0
 
     # Add audit columns
     df = df.copy()
-    df["_ingested_at"] = datetime.now(timezone.utc)
+    df["_ingested_at"] = datetime.now(UTC)
     df["_source_system"] = target_table
 
-    if_exists = "append" if write_mode in ("append", "merge") else "replace"
 
     with target_engine.begin() as conn:
         conn.exec_driver_sql(f"CREATE SCHEMA IF NOT EXISTS {target_schema};")
@@ -226,7 +228,7 @@ def load_batch(
             name=target_table,
             con=conn,
             schema=target_schema,
-            if_exists=if_exists,
+            if_exists="append",
             index=False,
             method="multi",
             chunksize=10_000,
@@ -240,7 +242,7 @@ def load_batch(
 def run_ingestion(
     source: SourceConfig,
     target: TargetConfig,
-    validation_rules_path: Optional[Path] = None,
+    validation_rules_path: Path | None = None,
 ) -> IngestionResult:
     target_table = f"{target.table_prefix}{source.name}"
     result = IngestionResult(source=source.name, target_table=target_table)
@@ -256,7 +258,7 @@ def run_ingestion(
              engine_scope(target.connection_uri) as tgt_eng:
 
             last_wm = get_last_watermark(tgt_eng, source.name)
-            max_wm_seen: Optional[str] = last_wm
+            max_wm_seen: str | None = last_wm
 
             for batch in extract_incremental(src_eng, source, last_wm):
                 result.rows_extracted += len(batch)
@@ -280,7 +282,7 @@ def run_ingestion(
 
         return result.finalize(status="success")
 
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.exception("Ingestion failed for %s", source.name)
         return result.finalize(status="failed", error=str(exc))
 
@@ -288,7 +290,7 @@ def run_ingestion(
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Legacy -> Modern ingestion sample")
     parser.add_argument("--source-name", required=True, help="Logical source name")
     parser.add_argument("--source-uri", required=True, help="SQLAlchemy URI for source")
@@ -301,7 +303,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--target-schema", default="raw")
     parser.add_argument("--target-prefix", default="legacy_")
     parser.add_argument(
-        "--write-mode", choices=["append", "overwrite", "merge"], default="append"
+        "--write-mode", choices=["append"], default="append"
     )
 
     parser.add_argument(
@@ -312,7 +314,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     source = SourceConfig(

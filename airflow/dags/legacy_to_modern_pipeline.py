@@ -18,22 +18,22 @@ values.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from pathlib import Path
-
-from airflow import DAG
-from airflow.operators.empty import EmptyOperator
-from airflow.operators.bash import BashOperator
-from airflow.operators.python import PythonOperator
-
 # Local import; in a real deployment, scripts/ would be on PYTHONPATH or
 # packaged as part of the DAG bundle.
 import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from airflow.operators.bash import BashOperator
+from airflow.operators.empty import EmptyOperator
+from airflow.operators.python import PythonOperator
+
+from airflow import DAG
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(REPO_ROOT / "scripts"))
 
-from sample_ingestion import (  # noqa: E402
+from sample_ingestion import (
     SourceConfig,
     TargetConfig,
     run_ingestion,
